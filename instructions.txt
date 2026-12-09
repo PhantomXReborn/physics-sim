@@ -1,0 +1,477 @@
+================================================================
+PHYSICS SIM PROJECT — BUILD GUIDE
+================================================================
+
+This file walks you through filling in the rest of the project.
+Build in the order listed. Each file compiles/runs on its own
+once its dependencies (listed at the top) exist.
+
+Project root layout (target):
+
+    physics-sim/
+    ├── main.py
+    ├── requirements.txt
+    ├── INSTRUCTIONS.txt        <- this file
+    ├── README.md
+    ├── physics/
+    │   ├── __init__.py         (done)
+    │   ├── integrators.py
+    │   ├── bodies.py
+    │   └── forces.py
+    ├── simulations/
+    │   ├── __init__.py         (done)
+    │   ├── projectile.py
+    │   ├── pendulum.py
+    │   └── orbits.py
+    └── ui/
+        ├── __init__.py         (done)
+        ├── app.py
+        └── controls.py
+
+
+----------------------------------------------------------------
+STEP 0 — requirements.txt
+----------------------------------------------------------------
+File: requirements.txt
+
+Contents:
+
+    numpy
+    matplotlib
+    scipy
+
+Install:
+
+    python -m pip install -r requirements.txt
+
+
+----------------------------------------------------------------
+STEP 1 — physics/integrators.py
+----------------------------------------------------------------
+Depends on: numpy
+
+Purpose: numerical integrators. Pure math, NO UI imports.
+
+What to write:
+
+  import numpy as np
+
+  def euler(state, dt, accel_fn):
+      """state = (pos, vel); accel_fn(pos, vel) -> acceleration array."""
+      pos, vel = state
+      vel = vel + accel_fn(pos, vel) * dt
+      pos = pos + vel * dt
+      return pos, vel
+
+  def verlet(state, dt, accel_fn, prev_accel=None):
+      """Velocity Verlet. Better energy behaviour than Euler.
+         Keep prev_accel between calls if you need exactness."""
+      pos, vel = state
+      a = accel_fn(pos, vel)
+      pos = pos + vel * dt + 0.5 * a * dt * dt
+      a_new = accel_fn(pos, vel)
+      vel = vel + 0.5 * (a + a_new) * dt
+      return pos, vel
+
+  def rk4(state, dt, accel_fn):
+      """Fourth-order Runge-Kutta. Best for orbits/oscillators."""
+      pos, vel = state
+      # k1
+      a1 = accel_fn(pos, vel)
+      # k2
+      a2 = accel_fn(pos + 0.5*dt*vel, vel + 0.5*dt*a1)
+      # k3
+      a3 = accel_fn(pos + 0.5*dt*(vel + 0.5*dt*a1), vel + 0.5*dt*a2)
+      # k4
+      a4 = accel_fn(pos + dt*(vel + 0.5*dt*a2), vel + dt*a3)
+      pos = pos + dt*vel + (dt*dt/6.0)*(a1 + a2 + a3)
+      vel = vel + (dt/6.0)*(a1 + 2*a2 + 2*a3 + a4)
+      return pos, vel
+
+Test it: from physics.integrators import euler, verlet, rk4
+
+Why separate: you can unit-test this in a headless env
+(pytest, notebook) without ever opening a Tkinter window.
+
+
+----------------------------------------------------------------
+STEP 2 — physics/bodies.py
+----------------------------------------------------------------
+Depends on: numpy
+
+Purpose: a Body dataclass + helpers to convert body lists to arrays.
+
+What to write:
+
+  from dataclasses import dataclass, field
+  import numpy as np
+
+  @dataclass
+  class Body:
+      pos: np.ndarray
+      vel: np.ndarray
+      mass: float = 1.0
+      radius: float = 0.2
+      color: str = "crimson"
+
+  def to_arrays(bodies):
+      """Return (positions, velocities) as (N,2) float arrays."""
+      pos = np.array([b.pos for b in bodies], dtype=float)
+      vel = np.array([b.vel for b in bodies], dtype=float)
+      return pos, vel
+
+  def from_arrays(bodies, pos, vel):
+      """Write arrays back into the Body objects in place."""
+      for b, p, v in zip(bodies, pos, vel):
+          b.pos = p
+          b.vel = v
+
+Test it: from physics.bodies import Body, to_arrays
+
+
+----------------------------------------------------------------
+STEP 3 — physics/forces.py
+----------------------------------------------------------------
+Depends on: numpy
+
+Purpose: reusable force/acceleration functions.
+
+What to write:
+
+  import numpy as np
+
+  def gravity_constant(g=9.81):
+      """Returns a closure accel_fn(pos, vel) -> np.array([0, -g])."""
+      def accel(pos, vel):
+          return np.array([0.0, -g])
+      return accel
+
+  def spring_force(pos, vel, k=10.0, rest=np.array([0.0, 0.0])):
+      """Hooke's law toward a rest point -> acceleration."""
+      return -k * (pos - rest)     # if mass == 1
+
+  def drag(vel, coeff=0.1):
+      """Linear drag as an acceleration contribution."""
+      return -coeff * vel
+
+  def n_body_gravity(positions, masses, G=1.0):
+      """positions (N,2), masses (N,) -> (N,2) accelerations."""
+      n = len(positions)
+      acc = np.zeros_like(positions)
+      for i in range(n):
+          for j in range(n):
+              if i == j:
+                  continue
+              r = positions[j] - positions[i]
+              dist2 = np.dot(r, r) + 1e-9
+              acc[i] += G * masses[j] * r / dist2 ** 1.5
+      return acc
+
+Rule of thumb: forces return acceleration (assume mass=1 for now).
+Multiply by 1/mass later when you add mass-aware stepping.
+
+
+----------------------------------------------------------------
+STEP 4 — simulations/projectile.py
+----------------------------------------------------------------
+Depends on: numpy, physics.integrators
+
+Purpose: one concrete sim. Required interface:
+
+      class Projectile:
+          def __init__(...)
+          def reset(self)
+          def step(self, dt)        # advances internal state
+          # attributes the UI will read:
+          #   self.pos  (np.ndarray [x,y])
+          #   self.vel  (np.ndarray [x,y])
+          #   self.history (list of past positions, optional)
+
+What to write:
+
+  import numpy as np
+  from physics.integrators import euler
+
+  class Projectile:
+      def __init__(self, g=9.81, bounce=0.8):
+          self.g = g
+          self.bounce = bounce
+          self.reset()
+
+      def reset(self):
+          self.pos = np.array([0.0, 0.0])
+          self.vel = np.array([5.0, 10.0])
+          self.history = []
+
+      def _accel(self, pos, vel):
+          return np.array([0.0, -self.g])
+
+      def step(self, dt):
+          self.pos, self.vel = euler((self.pos, self.vel), dt, self._accel)
+          if self.pos[1] < 0:
+              self.pos[1] = 0
+              self.vel[1] *= -self.bounce
+          self.history.append(self.pos.copy())
+
+Test it: from simulations.projectile import Projectile
+        p = Projectile(); p.step(0.02); print(p.pos)
+
+
+----------------------------------------------------------------
+STEP 5 — simulations/pendulum.py
+----------------------------------------------------------------
+Depends on: numpy, physics.integrators
+
+Same interface as Projectile (reset / step / .pos).
+For a single pendulum it's easier to keep state as (theta, omega)
+and convert to a Cartesian (x, y) for the UI's .pos attribute.
+
+What to write:
+
+  import numpy as np
+  from physics.integrators import rk4
+
+  class Pendulum:
+      def __init__(self, L=1.0, g=9.81):
+          self.L = L
+          self.g = g
+          self.reset()
+
+      def reset(self):
+          self.theta = 1.2       # radians
+          self.omega = 0.0
+          self.pos = np.array([0.0, 0.0])
+          self._sync()
+
+      def _sync(self):
+          self.pos = np.array([self.L*np.sin(self.theta),
+                               -self.L*np.cos(self.theta)])
+
+      def _accel(self, theta, omega):
+          # state here is (theta, omega), not (pos, vel).
+          # Accel of omega: -(g/L) sin(theta)
+          return np.array([omega, -(self.g/self.L)*np.sin(theta)])
+
+      def step(self, dt):
+          # Reuse an RK4-style integrator on the phase-space (theta, omega).
+          theta, omega = self.theta, self.omega
+          def f(s):
+              th, om = s
+              return np.array([om, -(self.g/self.L)*np.sin(th)])
+          s = np.array([theta, omega])
+          k1 = f(s)
+          k2 = f(s + 0.5*dt*k1)
+          k3 = f(s + 0.5*dt*k2)
+          k4 = f(s + dt*k3)
+          s = s + (dt/6.0)*(k1 + 2*k2 + 2*k3 + k4)
+          self.theta, self.omega = s
+          self._sync()
+
+  NOTE: the integrators in physics/integrators.py are written for
+  (pos, vel) with an accel_fn. For phase-space sims like this one
+  it's fine to integrate inline (shown above) OR add a generic
+  `integrate_phase_state(f, s, dt, method)` helper to integrators.py.
+  Either is fine — just be consistent.
+
+Test it: from simulations.pendulum import Pendulum
+        p = Pendulum(); p.step(0.02); print(p.pos)
+
+
+----------------------------------------------------------------
+STEP 6 — simulations/orbits.py
+----------------------------------------------------------------
+Depends on: numpy, physics.integrators, physics.forces
+
+Same interface again. Use n_body_gravity + rk4 for stability.
+
+What to write:
+
+  import numpy as np
+  from physics.integrators import rk4
+
+  class Orbits:
+      def __init__(self, G=1.0):
+          self.G = G
+          self.reset()
+
+      def reset(self):
+          # Sun at origin + two planets
+          self.masses = np.array([1.0, 0.001, 0.0005])
+          self.pos = np.array([[0.0, 0.0],
+                               [5.0, 0.0],
+                               [0.0, 8.0]])
+          self.vel = np.array([[0.0, 0.0],
+                               [0.0, 1.0],
+                               [-0.7, 0.0]])
+          self.history = []   # list of pos snapshots
+          # convenience single-body attributes for UI compatibility
+          self.ui_pos = self.pos[1].copy()
+
+      def _accel_all(self, pos):
+          # Simple Newtonian N-body
+          N = len(pos)
+          acc = np.zeros_like(pos)
+          for i in range(N):
+              for j in range(N):
+                  if i == j: continue
+                  r = pos[j] - pos[i]
+                  d2 = np.dot(r, r) + 1e-6
+                  acc[i] += self.G * self.masses[j] * r / d2**1.5
+          return acc
+
+      def step(self, dt):
+          # Integrate the whole system with RK4 in phase space.
+          pos, vel = self.pos, self.vel
+          def f(s):
+              p, v = s[:len(p0)], s[len(p0):]
+              return np.concatenate([v, self._accel_all(p)])
+          p0 = pos.copy()
+          s = np.concatenate([pos, vel])
+          k1 = f(s)
+          k2 = f(s + 0.5*dt*k1)
+          k3 = f(s + 0.5*dt*k2)
+          k4 = f(s + dt*k3)
+          s = s + (dt/6.0)*(k1 + 2*k2 + 2*k3 + k4)
+          self.pos = s[:len(p0)]
+          self.vel = s[len(p0):]
+          self.history.append(self.pos.copy())
+          self.ui_pos = self.pos[1].copy()
+
+Test it: from simulations.orbits import Orbits
+        o = Orbits(); o.step(0.01); print(o.pos)
+
+
+----------------------------------------------------------------
+STEP 7 — ui/controls.py
+----------------------------------------------------------------
+Depends on: tkinter
+
+Purpose: small reusable Tkinter widget builders.
+
+What to write:
+
+  import tkinter as tk
+  from tkinter import ttk
+
+  def make_slider(parent, label, lo, hi, var, callback=None):
+      ttk.Label(parent, text=label).pack(anchor="w")
+      s = ttk.Scale(parent, from_=lo, to=hi, variable=var,
+                    command=callback)
+      s.pack(fill=tk.X, pady=(0, 6))
+      return s
+
+  def make_button_row(parent, buttons):
+      """buttons: list of (label, callback) tuples."""
+      frame = ttk.Frame(parent)
+      frame.pack(fill=tk.X, pady=4)
+      for label, cb in buttons:
+          ttk.Button(frame, text=label, command=cb).pack(
+              side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+      return frame
+
+
+----------------------------------------------------------------
+STEP 8 — ui/app.py
+----------------------------------------------------------------
+Depends on: tkinter, matplotlib, ui.controls,
+            simulations.projectile (start with just projectile)
+
+Purpose: the PhysicsSim class from the earlier skeleton. Builds
+the control panel, embeds the Matplotlib canvas, runs the
+animation loop, and delegates stepping to the current sim.
+
+Start by copying the PhysicsSim class from "Skeleton 1" in the
+chat, then:
+
+  1. Replace the inline projectile logic in _step() with:
+
+         self.sim.step(self.dt)
+
+     where self.sim = Projectile() in __init__.
+
+  2. Change the reset() method to call self.sim.reset() and
+     clear the trail.
+
+  3. In _update(), read position from self.sim.pos instead of
+     self.state.
+
+  4. Use ui.controls.make_slider / make_button_row to build
+     the control panel, e.g.:
+
+         from ui.controls import make_slider, make_button_row
+
+         self.gravity_var = tk.DoubleVar(value=9.81)
+         make_slider(control, "Gravity (m/s^2)", 0, 30,
+                     self.gravity_var, self._update_gravity)
+         make_button_row(control, [
+             ("Start", self.start),
+             ("Pause", self.pause),
+             ("Reset", self.reset),
+         ])
+
+  5. (Optional) Add a dropdown to switch simulations:
+
+         self.sim_name = tk.StringVar(value="projectile")
+         ttk.Combobox(control, textvariable=self.sim_name,
+                      values=["projectile", "pendulum", "orbits"],
+                      state="readonly").pack(fill=tk.X)
+         ttk.Button(control, text="Load",
+                    command=self._load_sim).pack(fill=tk.X)
+
+     _load_sim reads sim_name, imports the matching class,
+     assigns self.sim, clears history, and redraws.
+
+
+----------------------------------------------------------------
+STEP 9 — main.py
+----------------------------------------------------------------
+Depends on: tkinter, ui.app
+
+What to write:
+
+  import tkinter as tk
+  from ui.app import PhysicsSim
+
+  if __name__ == "__main__":
+      root = tk.Tk()
+      PhysicsSim(root)
+      root.mainloop()
+
+
+----------------------------------------------------------------
+STEP 10 — README.md (brief)
+----------------------------------------------------------------
+Include:
+  - what the project does (one paragraph)
+  - "python main.py" to run
+  - dependencies
+  - note that physics/ and simulations/ are UI-free
+
+
+----------------------------------------------------------------
+RUN ORDER (recommended)
+----------------------------------------------------------------
+1. python -m pip install -r requirements.txt
+2. python -c "from physics.integrators import euler; print('ok')"
+3. python -c "from simulations.projectile import Projectile; p=Projectile(); p.step(0.02); print(p.pos)"
+4. python main.py
+
+If step 4 fails with "No module named ui" run from the project
+root (the folder containing main.py), NOT from inside a subfolder.
+
+
+----------------------------------------------------------------
+RULES OF THUMB
+----------------------------------------------------------------
+- physics/ and simulations/ must NEVER import tkinter or matplotlib.
+  This keeps them testable and swappable (e.g. PyQt later).
+- Every simulation class exposes: reset(), step(dt), and a .pos
+  attribute (np.ndarray of length 2 for a single body, or (N,2)
+  for multi-body). The UI only depends on that contract.
+- Keep dt fixed in the UI (e.g. 0.02) so behavior is reproducible.
+- Prefer verlet() for oscillators/springs, rk4() for orbits.
+  euler() is fine for quick projectile stuff but drifts.
+
+================================================================
+END
+================================================================

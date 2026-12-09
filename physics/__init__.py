@@ -1,0 +1,1 @@
+"""Pure physics: integrators, bodies, forces. No UI imports allowed here."""
